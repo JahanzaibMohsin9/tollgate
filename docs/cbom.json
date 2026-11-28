@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:f823ae08-5ce0-5dc4-a21c-edcda5739adf",
+  "serialNumber": "urn:uuid:b915ff0f-72fc-5d08-b429-98590e386170",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-11-24T21:26:29Z",
+    "timestamp": "2026-11-28T17:59:17Z",
     "tools": {
       "components": [
         {
@@ -41,14 +41,6 @@
       {
         "name": "qorescan:chain:rest",
         "value": "https://api-testnet.qore.host"
-      },
-      {
-        "name": "qorescan:chain:id",
-        "value": "qorechain-diana"
-      },
-      {
-        "name": "qorescan:chain:consensus-engine-version",
-        "value": "0.38.26"
       },
       {
         "name": "qorescan:chain:protocol-feature",
@@ -184,7 +176,7 @@
       },
       {
         "name": "qorescan:chain:protocol-features",
-        "value": "353 enabled at height 10689804 (33 PQC-related listed)"
+        "value": "353 enabled at height 10923379 (33 PQC-related listed)"
       },
       {
         "name": "qorescan:chain:pqc:hybrid-signature-mode",
@@ -241,6 +233,10 @@
       {
         "name": "qorescan:solidity:files",
         "value": "5"
+      },
+      {
+        "name": "qorescan:note",
+        "value": "[warning] chain: node info: Get \"https://api-testnet.qore.host/cosmos/base/tendermint/v1beta1/node_info\": read tcp 192.168.100.121:51200->104.18.12.139:443: wsarecv: An existing connection was forcibly closed by the remote host. (https://api-testnet.qore.host)"
       }
     ]
   },
@@ -613,7 +609,7 @@
           {
             "location": "https://api-testnet.qore.host/cosmos/base/tendermint/v1beta1/validatorsets/latest?pagination.limit=1000",
             "symbol": "validators[].pub_key",
-            "additionalContext": "4 active validators with /cosmos.crypto.ed25519.PubKey consensus keys at height 10689806"
+            "additionalContext": "4 active validators with /cosmos.crypto.ed25519.PubKey consensus keys at height 10923381"
           }
         ]
       },
@@ -890,6 +886,62 @@
         {
           "name": "qorescan:pqc:hybrid-signature-mode",
           "value": "required"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/algorithm/ml-kem-1024",
+      "name": "ML-KEM-1024",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "https://api-testnet.qore.host/qorechain/pqc/v1/kem/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+            "symbol": "key",
+            "additionalContext": "KEM public key published by qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t"
+          },
+          {
+            "location": "https://api-testnet.qore.host/qorechain/pqc/v1/kem/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+            "symbol": "key",
+            "additionalContext": "KEM public key published by qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "parameterSetIdentifier": "1024",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.4.3"
+      },
+      "properties": [
+        {
+          "name": "qorescan:classification",
+          "value": "post-quantum"
+        },
+        {
+          "name": "qorescan:transition",
+          "value": "Not scheduled for deprecation by NIST IR 8547"
+        },
+        {
+          "name": "qorescan:standard",
+          "value": "FIPS 203"
+        },
+        {
+          "name": "qorescan:family",
+          "value": "ML-KEM"
+        },
+        {
+          "name": "qorescan:source",
+          "value": "chain"
         }
       ]
     },
@@ -1398,6 +1450,66 @@
     },
     {
       "type": "cryptographic-asset",
+      "bom-ref": "crypto/key/account-kem/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+      "name": "Account KEM public key qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "https://api-testnet.qore.host/qorechain/pqc/v1/kem/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+            "symbol": "key",
+            "additionalContext": "KEM public key published by qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "public-key",
+          "id": "qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+          "algorithmRef": "crypto/algorithm/ml-kem-1024",
+          "size": 12544,
+          "format": "raw"
+        }
+      },
+      "properties": [
+        {
+          "name": "qorescan:source",
+          "value": "chain"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/key/account-kem/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+      "name": "Account KEM public key qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "https://api-testnet.qore.host/qorechain/pqc/v1/kem/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+            "symbol": "key",
+            "additionalContext": "KEM public key published by qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "public-key",
+          "id": "qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+          "algorithmRef": "crypto/algorithm/ml-kem-1024",
+          "size": 12544,
+          "format": "raw"
+        }
+      },
+      "properties": [
+        {
+          "name": "qorescan:source",
+          "value": "chain"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "crypto/key/account-pqc/qor135wchn33e5sqtplvs573p26673tfj3v6flv2hv",
       "name": "Account PQC public key qor135wchn33e5sqtplvs573p26673tfj3v6flv2hv",
       "evidence": {
@@ -1531,7 +1643,7 @@
           {
             "location": "https://api-testnet.qore.host/cosmos/base/tendermint/v1beta1/validatorsets/latest?pagination.limit=1000",
             "symbol": "validators[].pub_key",
-            "additionalContext": "4 active validators with /cosmos.crypto.ed25519.PubKey consensus keys at height 10689806"
+            "additionalContext": "4 active validators with /cosmos.crypto.ed25519.PubKey consensus keys at height 10923381"
           }
         ]
       },
@@ -1701,6 +1813,7 @@
         "crypto/algorithm/hkdf-sha256",
         "crypto/algorithm/keccak-256",
         "crypto/algorithm/ml-dsa-87",
+        "crypto/algorithm/ml-kem-1024",
         "crypto/algorithm/rsa-pkcs1v15-sha256",
         "crypto/algorithm/sha-256",
         "crypto/algorithm/x25519mlkem768",
@@ -1712,6 +1825,8 @@
         "crypto/key/account-classical/qor135wchn33e5sqtplvs573p26673tfj3v6flv2hv",
         "crypto/key/account-classical/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
         "crypto/key/account-classical/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+        "crypto/key/account-kem/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+        "crypto/key/account-kem/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
         "crypto/key/account-pqc/qor135wchn33e5sqtplvs573p26673tfj3v6flv2hv",
         "crypto/key/account-pqc/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
         "crypto/key/account-pqc/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
@@ -1785,6 +1900,18 @@
       "ref": "crypto/key/account-classical/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
       "dependsOn": [
         "crypto/algorithm/ecdsa-secp256k1"
+      ]
+    },
+    {
+      "ref": "crypto/key/account-kem/qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t",
+      "dependsOn": [
+        "crypto/algorithm/ml-kem-1024"
+      ]
+    },
+    {
+      "ref": "crypto/key/account-kem/qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c",
+      "dependsOn": [
+        "crypto/algorithm/ml-kem-1024"
       ]
     },
     {

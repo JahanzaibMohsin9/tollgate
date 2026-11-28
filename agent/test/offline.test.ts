@@ -155,3 +155,118 @@ test("QoreChain's MCP server (@qorechain/mcp) starts over stdio and exposes the 
   // It is read-only by design: no tool signs or broadcasts.
   assert.ok(!names.some((n) => /sign|broadcast|send/.test(n)), names.join(","));
 });
+
+// ---------------------------------------------------------------- QoreSeal sealed calls (ML-KEM-1024)
+
+test("QoreSeal: a sealed request opens only with the provider's key AND the exact voucher it was sent with", async () => {
+  const { generateSealKeys, parseEnvelope, envelopeFromText } = await import("@qorechain/qoreseal");
+  const { sealRequest, openRequest } = await import("../src/seal.ts");
+  const provider = generateSealKeys();
+  const voucher = "2.6000000000000000.AAAA";
+  const text = sealRequest(provider.mlkemPublicKey, { path: "/v1/pq-status?address=0xabc" }, voucher);
+  assert.ok(text.startsWith("qoreseal:"));
+  const env = parseEnvelope(envelopeFromText(text));
+  assert.equal(env.mode, "mlkem", "ML-KEM-1024 only: nothing classical in the key exchange");
+  assert.equal(env.entries[0].mlkemCiphertext.length, 1568);
+  assert.ok(!Buffer.from(envelopeFromText(text)).toString("latin1").includes("pq-status"), "the path is not visible");
+  assert.deepEqual(openRequest(provider, text, voucher), { path: "/v1/pq-status?address=0xabc" });
+  assert.throws(() => openRequest(provider, text, "2.7000000000000000.AAAA"), "replayed with another voucher");
+  assert.throws(() => openRequest(generateSealKeys(), text, voucher), "someone else's key");
+});
+
+test("QoreSeal: a sealed answer is bound to its channel and cumulative amount", async () => {
+  const { generateSealKeys } = await import("@qorechain/qoreseal");
+  const { sealResponse, openResponse } = await import("../src/seal.ts");
+  const payer = generateSealKeys();
+  const text = sealResponse(payer.mlkemPublicKey, '{"q_day_ready":true}', 2n, 6n);
+  assert.equal(openResponse(payer, text, 2n, 6n), '{"q_day_ready":true}');
+  assert.throws(() => openResponse(payer, text, 2n, 7n));
+  assert.throws(() => openResponse(payer, text, 3n, 6n));
+});
+
+test("provider: a sealed request it cannot open is refused with 400 before any voucher is taken", async () => {
+  const { generateSealKeys } = await import("@qorechain/qoreseal");
+  const { sealRequest } = await import("../src/seal.ts");
+  const dir = mkdtempSync(join(tmpdir(), "tollgate-"));
+  const account = await deriveUnifiedAccount(generateMnemonic(), 0);
+  const keys = generateSealKeys();
+  const p = new TollgateProvider({ account, escrow: ESCROW, priceWei: 10n ** 15n, vouchersPath: join(dir, "v.json"), port: 0, seal: keys });
+  const base = `http://127.0.0.1:${await p.listen()}`;
+  const voucher = "2.6000000000000000.AAAA";
+  const wrongKey = sealRequest(generateSealKeys().mlkemPublicKey, { path: "/v1/pq-status?address=0x0" }, voucher);
+  const r = await fetch(`${base}/v1/sealed`, { method: "POST", headers: { "x-tollgate-voucher": voucher }, body: wrongKey });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /nothing was charged/);
+  const replay = sealRequest(keys.mlkemPublicKey, { path: "/v1/pq-status?address=0x0" }, "2.5000000000000000.AAAA");
+  assert.equal((await fetch(`${base}/v1/sealed`, { method: "POST", headers: { "x-tollgate-voucher": voucher }, body: replay })).status, 400);
+  assert.equal(p.latestVoucher(2n), undefined, "no voucher was stored");
+  assert.equal((await (await fetch(`${base}/health`)).json()).sealed, true);
+  p.close();
+});
+
+test("agent: fetchSealed opens the answer only after the provider's ML-DSA-87 receipt over the sealed bytes verifies", async () => {
+  const { generateSealKeys } = await import("@qorechain/qoreseal");
+  const { openRequest, sealResponse } = await import("../src/seal.ts");
+  const { mldsa87 } = await import("@qorechain/pqc");
+  const { createHash } = await import("node:crypto");
+  const { receiptText } = await import("../src/texts.ts");
+  const dir = mkdtempSync(join(tmpdir(), "tollgate-"));
+  const voucher = await deriveUnifiedAccount(generateMnemonic(), 0);
+  const payerSeal = generateSealKeys();
+  const providerSeal = generateSealKeys();
+  const providerPq = await deriveUnifiedAccount(generateMnemonic(), 0);
+  const agent = new TollgateAgent({
+    escrow: ESCROW,
+    owner: { evm: "0x8D1D8BCe31cd200587Ec853D10aB5aF45699459A", cosmos: "qor1unused" },
+    ed25519PrivateKey: `0x${"11".repeat(32)}` as Hex,
+    voucher,
+    relayer: voucher,
+    statePath: join(dir, "a.json"),
+    seal: payerSeal,
+  });
+  // Keys the agent would read from chain (pqcKeyStatus and the KEM key registry), stubbed for the offline test.
+  (agent as unknown as { providerKeys: Map<string, Uint8Array> }).providerKeys.set(PROVIDER, providerPq.pqc.publicKey);
+  (agent as unknown as { providerKems: Map<string, Uint8Array> }).providerKems.set(PROVIDER, providerSeal.mlkemPublicKey);
+
+  let tamper = false;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const c of req) body += c;
+    const v = req.headers["x-tollgate-voucher"] as string;
+    const [id, cum] = v.split(".");
+    const inner = openRequest(providerSeal, body, v); // the provider can read it
+    let out = sealResponse(payerSeal.mlkemPublicKey, JSON.stringify({ path: inner.path, q_day_ready: true }), BigInt(id), BigInt(cum));
+    const sha = createHash("sha256").update(out).digest("hex");
+    const receipt = mldsa87.sign(providerPq.pqc.secretKey, qoreSignBytes(receiptText({ provider: PROVIDER, channelId: BigInt(id), cumulativeWei: BigInt(cum), bodySha256: sha })));
+    if (tamper) out = sealResponse(payerSeal.mlkemPublicKey, JSON.stringify({ q_day_ready: false }), BigInt(id), BigInt(cum));
+    res.writeHead(200, { "x-tollgate-cumulative": cum, "x-tollgate-receipt": Buffer.from(receipt).toString("base64") });
+    res.end(out);
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const ch = { id: 2n, provider: PROVIDER, priceWei: 10n ** 15n };
+
+  const r = await agent.fetchSealed(base, "/v1/pq-status?address=0xabc", ch);
+  assert.ok(r.ok && r.receiptValid && r.opened);
+  assert.deepEqual(JSON.parse(r.body), { path: "/v1/pq-status?address=0xabc", q_day_ready: true });
+  assert.ok(r.sealedRequest.startsWith("qoreseal:") && !r.sealedRequest.includes("pq-status"));
+
+  tamper = true; // provider swaps the sealed answer after signing: the receipt no longer matches, nothing is opened
+  const t = await agent.fetchSealed(base, "/v1/pq-status?address=0xabc", ch);
+  server.close();
+  assert.ok(t.ok && !t.receiptValid && !("opened" in t && t.opened));
+  assert.equal(agent.spent(2n), 2n * 10n ** 15n, "both calls were paid (the voucher was consumed)");
+});
+
+test("MsgRegisterKEMKey: the SDK message the signer sends is byte-identical to QoreSeal's buildRegisterKemKeyMessage", async () => {
+  const { buildRegisterKemKeyMessage, generateSealKeys } = await import("@qorechain/qoreseal");
+  const { msg, qorechainRegistry } = await import("@qorechain/sdk");
+  const k = generateSealKeys().mlkemPublicKey;
+  const sender = "qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t";
+  type Reg = { encodeAsAny(m: unknown): { typeUrl: string; value: Uint8Array } };
+  const reg = (typeof qorechainRegistry === "function" ? (qorechainRegistry as () => Reg)() : qorechainRegistry) as unknown as Reg;
+  const ours = reg.encodeAsAny(msg.pqc.registerKemKey({ sender, algorithmId: 2, publicKey: k }));
+  const ref = buildRegisterKemKeyMessage({ sender, mlkemPublicKey: k });
+  assert.equal(ours.typeUrl, ref.typeUrl);
+  assert.deepEqual(Buffer.from(ours.value), Buffer.from(ref.value));
+});

@@ -56,3 +56,4 @@ td.num { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; text-a
 .reason { font-size: 13px; color: var(--muted); margin-top: 2px; word-break: break-word; }
 .flow ol { margin: 10px 0 0; padding-left: 22px; }
 .flow li { margin: 6px 0; }
+.wrap { white-space: pre-wrap; word-break: break-all; }

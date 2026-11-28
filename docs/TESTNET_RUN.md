@@ -181,3 +181,99 @@ Claude Sonnet 5.5, headless, with the Tollgate tools and QoreChain's read-only M
 - the paid answers agree with QoreChain's own `get_pq_status`.
 
 Transcript: [claude-session-2/README.md](claude-session-2/README.md). Live view of every channel and these transactions: https://tollgate-alpha.vercel.app
+
+## 14. Sealed calls with QoreSeal: ML-KEM-1024 both ways (2026-11-28)
+
+Paid calls can now be sealed with QoreChain's QoreSeal kit ([`@qorechain/qoreseal`](https://www.npmjs.com/package/@qorechain/qoreseal)). The agent seals each request to the **provider's** ML-KEM-1024 key, and the provider seals each answer to the channel's **voucher account**. Both keys are published in QoreChain's **KEM key registry** (`x/pqc` `MsgRegisterKEMKey`) and read from it, never from the request. The voucher header is the request envelope's associated data, and `<channel>.<cumulative>` is the answer's, so neither can be replayed against another payment. The provider's ML-DSA-87 receipt signs `sha256` of the **sealed** answer, so the payment proof can be checked by anyone while only the agent can read the content. Design: [`agent/src/seal.ts`](../agent/src/seal.ts); run: `npm run sealed` in `agent/`.
+
+| Step | Transaction | Result |
+|---|---|---|
+| Provider publishes its ML-KEM-1024 key (hybrid-signed `MsgRegisterKEMKey`) | [`FFA56545…`](https://explore.qore.network/tx/FFA56545BA250AF02F23F690A7F70C46A930C64C3475C4F33B84CFCA34093C6C) | executed, height 10923094, 1568-byte key |
+| Agent's voucher account publishes its ML-KEM-1024 key | [`1A5E0A6D…`](https://explore.qore.network/tx/1A5E0A6D049001C3551720BC9C0370438E195B3A2054549E0A5201EBA0106B80) | executed, height 10923102 |
+| 3 sealed paid calls on channel 2 | none (off chain) | request 1,763 B and answer 1,854 B envelopes (`mlkem` mode, 1,568-byte ML-KEM ciphertext); **3/3 receipts verified, 3/3 answers opened** |
+| A sealed request replayed with another voucher; one sealed to the wrong key | none | both **HTTP 400, nothing charged**: the provider opens the envelope before it takes the voucher |
+| Provider's scoped EVM window (1 tx, escrow only) | [`791D2EE8…`](https://explore.qore.network/tx/791D2EE874C5B78EBB26554F0EA64B9EBDE5B3130A7556450CA0187332E84D0E) | executed |
+| **One claim settles channel 2's vouchers** (0.003 → 0.008 QOR) | [`C8609154…`](https://explore.qore.network/tx/C8609154D4B81ACF9279FAE9846ABDC9BC73B2FD9E9B0846A037A17359C81BC4) (EVM `0x9c83c197…`) | executed, about 310k gas |
+
+Output of `npm run sealed`:
+```
+Tollgate sealed calls (QoreSeal, ML-KEM-1024) on qorechain-diana, block 10923090
+
+1. ML-KEM-1024 keys in QoreChain's KEM key registry (x/pqc MsgRegisterKEMKey)
+   provider               qor1k5v2ueawyufz6sc5xekvtrccsy7u3zrgxtxd7c  1568-byte key registered  tx FFA56545BA250AF02F23F690A7F70C46A930C64C3475C4F33B84CFCA34093C6C
+   agent voucher account  qor1ca44dpeh5gy3v8fyx97kddp9296fmcjrau7q6t  1568-byte key registered  tx 1A5E0A6D049001C3551720BC9C0370438E195B3A2054549E0A5201EBA0106B80
+
+2. 3 sealed paid calls on channel 2 (deposit 0.2 QOR, settled 0.003 QOR, vouchers so far 0.005 QOR)
+   call 1: request 1763 B sealed (mlkem, 1568-byte ML-KEM ciphertext) -> answer 1854 B sealed; receipt valid, opened yes; vouchers 0.006 QOR
+   call 2: request 1763 B sealed (mlkem, 1568-byte ML-KEM ciphertext) -> answer 1854 B sealed; receipt valid, opened yes; vouchers 0.007 QOR
+   call 3: request 1763 B sealed (mlkem, 1568-byte ML-KEM ciphertext) -> answer 1854 B sealed; receipt valid, opened yes; vouchers 0.008 QOR
+   what travels: qoreseal:UVNFTAECAgEBABn_H9R0IYKst9acjALzBXwAASfw1gQiDKYIXmBAcd1…
+   what the agent reads after opening: {"address":"0x8D1D8BCe31cd200587Ec853D10aB5aF45699459A","mldsa87_registered":true,"possession_proven":true,"q_day_ready":true,"checked_at":"2026-11-28T17:52:28.234Z"}
+   3/3 answers verified (ML-DSA-87 receipt) and opened (ML-KEM-1024)
+
+3. refused, nothing charged
+   request sealed with one voucher, sent with another  -> HTTP 400 sealed request did not open (wrong key, tampered, or sent with another voucher); nothing was charged
+   request sealed to a key that is not the provider's   -> HTTP 400 sealed request did not open (wrong key, tampered, or sent with another voucher); nothing was charged
+   provider still holds 0.008 QOR for channel 2: neither refusal moved it
+
+4. one claim settles the channel's vouchers
+   scoped EVM window (1 tx, only to the escrow) 791D2EE874C5B78EBB26554F0EA64B9EBDE5B3130A7556450CA0187332E84D0E
+   claim(0.008 QOR) 0x9c83c197c374633c43cbc6bc4cb5abbbf0ae8b438afcc161f79debe66f26c336  gas ~310500
+   channel 2 settled on chain: 0.003 QOR -> 0.008 QOR
+
+explorer: https://explore.qore.network/tx/0x9c83c197c374633c43cbc6bc4cb5abbbf0ae8b438afcc161f79debe66f26c336
+```
+
+**Through MCP** (`npm run mcp-sealed`): a real MCP client spawns `src/mcp.ts` over stdio, as Claude Desktop or Claude Code would. `tollgate_fetch` now seals by default, so the model gets `"sealed": "QoreSeal ML-KEM-1024 both ways"` with every verified answer; 2 paid calls, no transaction (vouchers 0.008 → 0.010 QOR). `TOLLGATE_SEALED=0` turns sealing off.
+```
+tollgate_fetch, as the model sees it: Call the provider's paid API (a /v1/ path). Pays one ML-DSA-87 voucher per call, verifies the provider's ML-DSA-87 receipt, and seals the request and the answer with QoreSeal (ML-KEM-1024) to keys registered on QoreChain.
+
+> model calls tollgate_fetch({"path":"/v1/pq-status?address=0x8D1D8BCe31cd200587Ec853D10aB5aF45699459A"})
+    {
+      "ok": true,
+      "receipt_verified": true,
+      "sealed": "QoreSeal ML-KEM-1024 both ways (answer: 1854-byte envelope)",
+      "paid_total_qor": "0.009",
+      "body": {
+        "address": "0x8D1D8BCe31cd200587Ec853D10aB5aF45699459A",
+        "mldsa87_registered": true,
+        "possession_proven": true,
+        "q_day_ready": true,
+        "checked_at": "2026-11-28T17:53:38.258Z"
+      }
+    }
+
+> model calls tollgate_fetch({"path":"/v1/pq-status?address=0xb518Ae67AE27122D4314366cC58F18813dc88868"})
+    {
+      "ok": true,
+      "receipt_verified": true,
+      "sealed": "QoreSeal ML-KEM-1024 both ways (answer: 1854-byte envelope)",
+      "paid_total_qor": "0.01",
+      "body": {
+        "address": "0xb518Ae67AE27122D4314366cC58F18813dc88868",
+        "mldsa87_registered": true,
+        "possession_proven": true,
+        "q_day_ready": true,
+        "checked_at": "2026-11-28T17:53:39.343Z"
+      }
+    }
+
+> model calls tollgate_status()
+    {
+      "channel": "2",
+      "provider": "0xb518Ae67AE27122D4314366cC58F18813dc88868",
+      "deposit_qor": "0.2",
+      "settled_on_chain_qor": "0.008",
+      "spent_by_vouchers_qor": "0.01",
+      "remaining_qor": "0.19",
+      "price_per_call_qor": "0.001",
+      "closed": false,
+      "exiting": false
+    }
+
+provider: 2 sealed calls served, 2 paid
+```
+
+**Check it yourself:** section 5 of the [demo page](https://tollgate-alpha.vercel.app) loads a real sealed answer from channel 2 (captured with `npm run sealed-sample`). In your browser it reads both ML-KEM-1024 keys from the registry, checks that the request and the answer were sealed to them, verifies the provider's ML-DSA-87 receipt over the sealed bytes with the `pqcVerify` precompile, and shows that a key made in your browser cannot open the answer. Changing one character makes the receipt fail.
+
+What stays public, by design: addresses, amounts, timing and envelope sizes (QoreSeal seals payloads, not metadata). The provider reads the requests it serves. QoreSeal is pre-1.0, with its construction pending external review.

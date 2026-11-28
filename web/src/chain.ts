@@ -104,6 +104,22 @@ export const voucherText = (channelId: bigint, provider: Address, cumulativeWei:
     `cumulative wei: ${cumulativeWei}`,
   ].join("\n");
 
+/** Byte-exact mirror of agent/src/texts.ts receiptText: what the provider signs for every paid answer. */
+export const receiptText = (p: { provider: Address; channelId: bigint; cumulativeWei: bigint; bodySha256: string }) =>
+  [
+    "Tollgate receipt v1",
+    `provider: ${p.provider.toLowerCase()}`,
+    `channel: ${p.channelId}`,
+    `cumulative wei: ${p.cumulativeWei}`,
+    `body sha256: ${p.bodySha256}`,
+  ].join("\n");
+
+export const sha256Hex = async (text: string) =>
+  [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** REST through the page's /lcd-testnet proxy (the public API sends no CORS headers). */
+export const REST = () => `${location.origin}/lcd-testnet`;
+
 /** QoreSign message-signing-v1: the bytes an ML-DSA-87 key signs for a given text. */
 export const qoreSignBytes = (text: string | Uint8Array) => toHex(messagePqSignBytes("qorechain-diana", text));
 
@@ -205,6 +221,27 @@ export const PROOFS: Proof[] = [
     hash: "4E5E8ED14864620A89DC81CC5BB3B20BD3B91895EBD855976969756D85F871C6",
     expect: "executed",
     source: "docs/claude-session/README.md",
+  },
+  {
+    label: "Provider publishes its ML-KEM-1024 key",
+    detail: "QoreSeal: MsgRegisterKEMKey into QoreChain's KEM key registry, hybrid signed",
+    hash: "FFA56545BA250AF02F23F690A7F70C46A930C64C3475C4F33B84CFCA34093C6C",
+    expect: "executed",
+    source: "docs/TESTNET_RUN.md#14",
+  },
+  {
+    label: "Agent's voucher account publishes its ML-KEM-1024 key",
+    detail: "the key sealed answers are encrypted to",
+    hash: "1A5E0A6D049001C3551720BC9C0370438E195B3A2054549E0A5201EBA0106B80",
+    expect: "executed",
+    source: "docs/TESTNET_RUN.md#14",
+  },
+  {
+    label: "One claim settles the sealed calls",
+    detail: "3 sealed calls plus earlier vouchers on channel 2, one ML-DSA-87 voucher (≈311k gas)",
+    hash: "C8609154D4B81ACF9279FAE9846ABDC9BC73B2FD9E9B0846A037A17359C81BC4",
+    expect: "executed",
+    source: "docs/TESTNET_RUN.md#14",
   },
 ];
 

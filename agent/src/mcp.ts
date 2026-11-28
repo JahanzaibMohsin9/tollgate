@@ -6,7 +6,9 @@
  *   tollgate_status        channel deposit / settled / spent, price, provider
  *   tollgate_open_channel  open a channel to the configured provider AS the owner's account, through the linked
  *                          agent key (MsgExecuteEVM; the chain enforces the owner's spending rule)
- *   tollgate_fetch         a paid GET against the provider's /v1/ API, with its ML-DSA-87 receipt verified
+ *   tollgate_fetch         a paid call to the provider's /v1/ API, with its ML-DSA-87 receipt verified. Sealed with
+ *                          QoreSeal (ML-KEM-1024) both ways when the provider and the voucher account have KEM keys
+ *                          in QoreChain's registry (TOLLGATE_SEALED=0 turns it off)
  *   tollgate_preflight     cross-check through QoreChain's own read-only MCP server (@qorechain/mcp): owner balance,
  *                          provider approval, ML-DSA-87 status of the provider and voucher signer, latest channel.
  *                          tollgate_open_channel runs it first, so calls the chain would refuse are not sent
@@ -30,6 +32,7 @@ import { TollgateAgent } from "./agent.ts";
 import { publicClient, requireAccount } from "./chain.ts";
 import { escrowAbi } from "./escrow.ts";
 import { QorechainReads, type Preflight } from "./qorechain.ts";
+import { describeEnvelope, sealKeysFromMnemonic } from "./seal.ts";
 
 const need = (k: string) => {
   const v = process.env[k]?.trim();
@@ -51,7 +54,9 @@ const agent = new TollgateAgent({
   voucher: await requireAccount("TG_VOUCHER_MNEMONIC"),
   relayer: await requireAccount("RELAYER_MNEMONIC"),
   statePath: fileURLToPath(new URL("../agent-vouchers.json", import.meta.url)),
+  seal: sealKeysFromMnemonic(need("TG_VOUCHER_MNEMONIC")),
 });
+const sealedCalls = process.env.TOLLGATE_SEALED !== "0";
 
 // Restart-safe: resume the owner's latest channel to this provider if it is still open (read from chain).
 if (channelId === undefined) {
@@ -77,7 +82,7 @@ async function preflight(depositWei?: bigint): Promise<Preflight | { unavailable
   }
 }
 
-const server = new McpServer({ name: "tollgate", version: "0.3.0" });
+const server = new McpServer({ name: "tollgate", version: "0.4.0" });
 
 server.tool("tollgate_status", "Show the payment channel: deposit, settled on chain, spent by vouchers, price per call.", {}, async () => {
   if (channelId === undefined) return text("No channel yet. Use tollgate_open_channel.");
@@ -125,12 +130,20 @@ server.tool(
 
 server.tool(
   "tollgate_fetch",
-  "Call the provider's paid API: GET <provider>/v1/<…>. Pays one ML-DSA-87 voucher per call and verifies the provider's ML-DSA-87 receipt over the response.",
+  "Call the provider's paid API (a /v1/ path). Pays one ML-DSA-87 voucher per call, verifies the provider's ML-DSA-87 receipt, and seals the request and the answer with QoreSeal (ML-KEM-1024) to keys registered on QoreChain.",
   { path: z.string().describe('A /v1/ path and query, e.g. "/v1/pq-status?address=0x…"') },
   async ({ path }) => {
     if (channelId === undefined) return text("No channel yet. Use tollgate_open_channel first.");
     if (!path.startsWith("/v1/")) return text("Only paid /v1/ endpoints of the configured provider are allowed.");
-    const r = await agent.fetch(`${providerUrl}${path}`, { id: channelId, provider, priceWei });
+    const ch = { id: channelId, provider, priceWei };
+    if (sealedCalls) {
+      const r = await agent.fetchSealed(providerUrl, path, ch);
+      if (!r.ok) return text({ ok: false, status: r.status, reason: r.reason });
+      if (!r.receiptValid || !r.opened) return text({ ok: false, paid_total_qor: formatEther(r.cumulative), reason: "provider receipt did not verify or the sealed answer did not open; the response was discarded" });
+      const env = describeEnvelope(r.sealedResponse);
+      return text({ ok: true, receipt_verified: true, sealed: `QoreSeal ML-KEM-1024 both ways (answer: ${env.bytes}-byte envelope)`, paid_total_qor: formatEther(r.cumulative), body: JSON.parse(r.body) });
+    }
+    const r = await agent.fetch(`${providerUrl}${path}`, ch);
     // Unpaid or unverified responses are NOT passed to the model: provider text is untrusted input (prompt injection).
     if (!r.ok) return text({ ok: false, status: r.status, reason: r.reason });
     if (!r.receiptValid) return text({ ok: false, paid_total_qor: formatEther(r.cumulative), reason: "provider receipt did NOT verify; the response was discarded" });

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { getAddress, parseEther, type Address } from "viem";
 import { loadState, requireAccount } from "../src/chain.ts";
 import { TollgateProvider } from "../src/provider.ts";
+import { sealKeysFromMnemonic } from "../src/seal.ts";
 
 const provider = new TollgateProvider({
   account: await requireAccount("TG_PROVIDER_MNEMONIC"),
@@ -13,6 +14,7 @@ const provider = new TollgateProvider({
   priceWei: parseEther(process.env.TOLLGATE_PRICE_QOR ?? "0.001"),
   port: Number(process.env.PORT ?? 8787),
   vouchersPath: fileURLToPath(new URL("../provider-vouchers.json", import.meta.url)),
+  seal: sealKeysFromMnemonic(process.env.TG_PROVIDER_MNEMONIC!.trim()), // POST /v1/sealed (QoreSeal, ML-KEM-1024)
 });
 const port = await provider.listen();
 provider.watchExits(3000);

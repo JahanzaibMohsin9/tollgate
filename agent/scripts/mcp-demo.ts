@@ -10,6 +10,7 @@ import { appendFileSync } from "node:fs";
 import { parseEther, type Address } from "viem";
 import { accountFromEnv, loadState } from "../src/chain.ts";
 import { TollgateProvider } from "../src/provider.ts";
+import { sealKeysFromMnemonic } from "../src/seal.ts";
 
 const st = loadState();
 const escrow = st.escrow as Address;
@@ -17,7 +18,7 @@ const providerAcc = await accountFromEnv("TG_PROVIDER_MNEMONIC");
 const owner = await accountFromEnv("TG_OWNER_MNEMONIC");
 const PRICE = parseEther("0.001");
 
-const provider = new TollgateProvider({ account: providerAcc, escrow, priceWei: PRICE, port: 8788 });
+const provider = new TollgateProvider({ account: providerAcc, escrow, priceWei: PRICE, port: 8788, seal: sealKeysFromMnemonic(process.env.TG_PROVIDER_MNEMONIC!.trim()) });
 await provider.listen();
 
 const transport = new StdioClientTransport({

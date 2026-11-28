@@ -10,7 +10,8 @@
  *
  * `fetch()` pays per call with an ever-increasing voucher. It only counts a call as paid when the provider
  * confirms it consumed that voucher (`x-tollgate-cumulative`), and reports whether the provider's ML-DSA-87
- * receipt over the response verified.
+ * receipt over the response verified. `fetchSealed()` does the same with the request and the answer sealed
+ * with QoreSeal (ML-KEM-1024) to keys read from QoreChain's KEM key registry (see seal.ts).
  */
 import { ed25519 } from "@noble/curves/ed25519";
 import { mldsa87 } from "@qorechain/pqc";
@@ -27,6 +28,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { encodeFunctionData, getAddress, hexToBytes, type Address, type Hex } from "viem";
 import { NET, broadcastNative, pqcKeyOf, publicClient } from "./chain.ts";
 import { escrowAbi } from "./escrow.ts";
+import type { SealKeyPair } from "@qorechain/qoreseal";
+import { openResponse, registeredKemKey, sealRequest } from "./seal.ts";
 import { qoreSignBytes, receiptText, voucherText } from "./texts.ts";
 
 export interface AgentOptions {
@@ -37,6 +40,8 @@ export interface AgentOptions {
   relayer: UnifiedAccount; // submits MsgExecuteEVM and pays fees
   /** Optional file that persists cumulative voucher amounts, so a restart never signs a lower total. */
   statePath?: string;
+  /** The voucher account's QoreSeal keys (ML-KEM-1024 public key registered on chain); enables fetchSealed(). */
+  seal?: SealKeyPair;
 }
 
 export interface ExecOutcome {
@@ -49,6 +54,7 @@ export class TollgateAgent {
   readonly edPub: Uint8Array;
   private cumulative = new Map<string, bigint>();
   private providerKeys = new Map<string, Uint8Array>();
+  private providerKems = new Map<string, Uint8Array>();
 
   constructor(private readonly o: AgentOptions) {
     this.edPub = ed25519.getPublicKey(hexToBytes(o.ed25519PrivateKey));
@@ -141,10 +147,47 @@ export class TollgateAgent {
    * ML-DSA-87 receipt over the response body verified.
    */
   async fetch(url: string, channel: { id: bigint; provider: Address; priceWei: bigint }) {
+    return this.paidCall(channel, (voucher) => fetch(url, { headers: { "x-tollgate-voucher": voucher } }));
+  }
+
+  /**
+   * Sealed pay-per-call (QoreSeal, ML-KEM-1024): the request path is sealed to the provider's key from
+   * QoreChain's KEM key registry, with the voucher header as associated data, and POSTed to /v1/sealed.
+   * The answer comes back sealed to this agent's voucher account; it is opened only after the provider's
+   * ML-DSA-87 receipt over the sealed bytes verified. Needs `seal` keys whose public key is registered on chain.
+   */
+  async fetchSealed(baseUrl: string, path: string, channel: { id: bigint; provider: Address; priceWei: bigint }) {
+    if (!this.o.seal) throw new Error("no QoreSeal keys configured for the voucher account");
+    const providerKem = await this.providerKemKey(channel.provider);
+    let sealedRequest = "";
+    const r = await this.paidCall(channel, (voucher) => {
+      sealedRequest = sealRequest(providerKem, { path }, voucher);
+      return fetch(`${baseUrl.replace(/\/$/, "")}/v1/sealed`, { method: "POST", headers: { "x-tollgate-voucher": voucher, "content-type": "text/plain" }, body: sealedRequest });
+    });
+    if (!r.ok) return { ...r, sealedRequest };
+    if (!r.receiptValid) return { ...r, sealedRequest, opened: false as const }; // never open what the provider did not sign
+    try {
+      const plain = openResponse(this.o.seal, r.body, channel.id, r.cumulative);
+      return { ...r, sealedRequest, sealedResponse: r.body, body: plain, opened: true as const };
+    } catch {
+      return { ...r, sealedRequest, opened: false as const };
+    }
+  }
+
+  private async providerKemKey(provider: Address) {
+    const k = this.providerKems.get(provider);
+    if (k) return k;
+    const key = await registeredKemKey(NET.rest, provider);
+    if (!key) throw new Error(`provider ${provider} has no ML-KEM-1024 key in QoreChain's KEM key registry`);
+    this.providerKems.set(provider, key);
+    return key;
+  }
+
+  private async paidCall(channel: { id: bigint; provider: Address; priceWei: bigint }, send: (voucherHeader: string) => Promise<Response>) {
     const k = this.key(channel.id);
     const next = (this.cumulative.get(k) ?? 0n) + channel.priceWei;
     const sig = this.signVoucher(channel.id, channel.provider, next);
-    const res = await fetch(url, { headers: { "x-tollgate-voucher": `${channel.id}.${next}.${Buffer.from(sig).toString("base64")}` } });
+    const res = await send(`${channel.id}.${next}.${Buffer.from(sig).toString("base64")}`);
     const body = await res.text();
     if (res.status !== 200) return { ok: false as const, status: res.status, body, reason: "not paid" };
     if (res.headers.get("x-tollgate-cumulative") !== next.toString()) {
@@ -157,7 +200,7 @@ export class TollgateAgent {
     const text = receiptText({ provider: channel.provider, channelId: channel.id, cumulativeWei: next, bodySha256 });
     const receiptValid =
       !!receipt && mldsa87.verify(await this.providerKey(channel.provider), qoreSignBytes(text), Uint8Array.from(Buffer.from(receipt, "base64")));
-    return { ok: true as const, status: 200, body, cumulative: next, receiptValid };
+    return { ok: true as const, status: 200, body, cumulative: next, receiptValid, receipt: receipt ?? "" };
   }
 
   spent(channelId: bigint) {

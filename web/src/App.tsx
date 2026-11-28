@@ -9,6 +9,7 @@ import {
   PRICE_WEI,
   PROOFS,
   REPO,
+  REST,
   VIDEO,
   client,
   encodeVoucher,
@@ -20,11 +21,27 @@ import {
   proofStatus,
   qoreSignBytes,
   readChannel,
+  receiptText,
+  sha256Hex,
   voucherText,
   type Channel,
   type ProofStatus,
 } from "./chain.ts";
 import { VOUCHER_1000_CALLS, VOUCHER_CLAUDE_SESSION } from "./vouchers.ts";
+import { envelopeFromText, envelopeToText, generateSealKeys, open as openEnvelope, parseEnvelope, recipientHint, seal } from "@qorechain/qoreseal";
+import { fetchKemKey } from "@qorechain/qoreseal/network";
+import sealedSample from "./sealed-sample.json";
+
+const SEALED = sealedSample as {
+  capturedAt: string;
+  channel: string;
+  cumulativeWei: string;
+  provider: Address;
+  voucherSigner: Address;
+  sealedRequest: string;
+  sealedResponse: string;
+  receipt: string;
+};
 
 type Check = { label: string; detail?: string; status: "pending" | "ok" | "bad"; value?: string };
 const short = (a: string) => `${a.slice(0, 8)}…${a.slice(-6)}`;
@@ -399,6 +416,145 @@ function Verify() {
   );
 }
 
+// ------------------------------------------------------------------ 5. sealed calls (QoreSeal, ML-KEM-1024)
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+function Sealed() {
+  const [answer, setAnswer] = useState(SEALED.sealedResponse);
+  const [items, setItems] = useState<Check[]>([]);
+  const [verdict, setVerdict] = useState<{ ok: boolean; msg: string }>();
+  const [busy, setBusy] = useState(false);
+  const [path, setPath] = useState(`/v1/pq-status?address=${LIVE.owner}`);
+  const [own, setOwn] = useState<string>();
+
+  function tamper() {
+    // Change one character inside the ciphertext (base64url), past the envelope header.
+    const i = answer.length - 40;
+    const c = answer[i] === "A" ? "B" : "A";
+    setAnswer(answer.slice(0, i) + c + answer.slice(i + 1));
+    setItems([]);
+    setVerdict(undefined);
+  }
+
+  async function check() {
+    setBusy(true);
+    setVerdict(undefined);
+    const out: Check[] = [];
+    const push = (c: Check) => {
+      out.push(c);
+      setItems([...out]);
+    };
+    try {
+      const [pk, vk] = await Promise.all([
+        fetchKemKey({ rest: REST(), address: SEALED.provider }),
+        fetchKemKey({ rest: REST(), address: SEALED.voucherSigner }),
+      ]);
+      for (const [who, k] of [["Provider", pk], ["Agent's voucher account", vk]] as const) {
+        push({
+          label: `${who}'s ML-KEM-1024 key, read from QoreChain's KEM key registry`,
+          status: k.registered && k.algorithmId === 2 ? "ok" : "bad",
+          value: k.registered ? `${k.publicKey?.length} B · height ${k.registeredHeight}` : "not registered",
+        });
+      }
+      const req = parseEnvelope(envelopeFromText(SEALED.sealedRequest));
+      const reqTo = !!pk.publicKey && sameBytes(req.entries[0].hint, recipientHint(req.salt, pk.publicKey));
+      push({ label: "The request was sealed to the provider's registered key", detail: `${req.mode} mode, recipient hint`, status: reqTo ? "ok" : "bad", value: `${envelopeFromText(SEALED.sealedRequest).length} B envelope` });
+
+      let env: ReturnType<typeof parseEnvelope> | undefined;
+      try {
+        env = parseEnvelope(envelopeFromText(answer));
+      } catch (e) {
+        push({ label: "The answer is not a valid QoreSeal envelope", detail: errText(e), status: "bad" });
+      }
+      if (env) {
+        const to = !!vk.publicKey && sameBytes(env.entries[0].hint, recipientHint(env.salt, vk.publicKey));
+        push({
+          label: "The answer was sealed to the voucher account's registered key",
+          detail: `${env.mode} mode: ML-KEM-1024 only, nothing classical`,
+          status: to ? "ok" : "bad",
+          value: `${env.entries[0].mlkemCiphertext.length} B ML-KEM ciphertext`,
+        });
+      }
+
+      const ks = await keyStatus(SEALED.provider);
+      const text = receiptText({ provider: SEALED.provider, channelId: BigInt(SEALED.channel), cumulativeWei: BigInt(SEALED.cumulativeWei), bodySha256: await sha256Hex(answer) });
+      const sig = bytesToHex(Uint8Array.from(atob(SEALED.receipt), (c) => c.charCodeAt(0)));
+      const valid = await pqcVerify(ks.pubkey, sig, qoreSignBytes(text));
+      push({ label: "Provider's ML-DSA-87 receipt over the sealed bytes", detail: "pqcVerify precompile, provider's registered key", status: valid ? "ok" : "bad", value: String(valid) });
+
+      let opened = false;
+      try {
+        openEnvelope({ chainId: "qorechain-diana", purpose: "tollgate-response-v1", envelope: envelopeFromText(answer), keys: generateSealKeys(), aad: new TextEncoder().encode(`${SEALED.channel}.${SEALED.cumulativeWei}`) });
+        opened = true;
+      } catch {
+        /* expected */
+      }
+      push({ label: "Try to open it with a key made in your browser", detail: "only the voucher account's ML-KEM-1024 key opens it", status: opened ? "bad" : "ok", value: opened ? "opened" : "refused" });
+      setVerdict(
+        valid && !opened
+          ? { ok: true, msg: `Sealed and paid. The provider signed exactly these ${envelopeFromText(answer).length} encrypted bytes for channel ${SEALED.channel} at ${qor(BigInt(SEALED.cumulativeWei))}, so anyone can check the payment proof, but only the agent can read the answer.` }
+          : { ok: false, msg: "The receipt does not match these bytes: the agent would discard this answer without opening it." },
+      );
+    } catch (e) {
+      push({ label: "Could not run the checks", detail: errText(e), status: "bad" });
+    }
+    setBusy(false);
+  }
+
+  async function sealOwn() {
+    try {
+      const k = await fetchKemKey({ rest: REST(), address: LIVE.provider });
+      if (!k.publicKey) throw new Error("the provider has no ML-KEM key registered");
+      const env = seal({
+        chainId: "qorechain-diana",
+        purpose: "tollgate-request-v1",
+        mode: "mlkem",
+        recipients: [{ mlkemPublicKey: k.publicKey }],
+        plaintext: new TextEncoder().encode(JSON.stringify({ path })),
+        aad: new TextEncoder().encode("demo voucher header"),
+      });
+      setOwn(`${envelopeToText(env).slice(0, 120)}…  (${env.length} bytes; only the provider's key opens it)`);
+    } catch (e) {
+      setOwn(errText(e));
+    }
+  }
+
+  return (
+    <section className="card">
+      <h2>5 · Sealed calls (QoreSeal, ML-KEM-1024)</h2>
+      <p className="small">
+        Paid calls can be sealed both ways with <code>@qorechain/qoreseal</code>. The agent seals the request to the provider's ML-KEM-1024 key, and the
+        provider seals the answer to the channel's voucher account. Both keys come from QoreChain's KEM key registry. The voucher travels as the envelope's
+        associated data, so a sealed request cannot be replayed with another payment. The receipt signs the sealed bytes, so the payment proof is public
+        while the content is not. Below is a real sealed answer from testnet (captured {SEALED.capturedAt.slice(0, 10)}).
+      </p>
+      <label htmlFor="sealed">Sealed answer (what travels on the wire)</label>
+      <textarea id="sealed" value={answer} onChange={(e) => setAnswer(e.target.value)} spellCheck={false} />
+      <div>
+        <button onClick={check} disabled={busy}>
+          {busy ? "Checking…" : "Check it"}
+        </button>
+        <button className="ghost" onClick={() => (setAnswer(SEALED.sealedResponse), setItems([]), setVerdict(undefined))}>
+          Real sealed answer
+        </button>
+        <button className="ghost" onClick={tamper}>
+          Tamper: change one character
+        </button>
+      </div>
+      <Checks items={items} />
+      {verdict && <div className={`verdict ${verdict.ok ? "ok" : "bad"}`}>{verdict.msg}</div>}
+      <label htmlFor="ownpath">Seal your own request to the provider's registered key</label>
+      <input id="ownpath" value={path} onChange={(e) => setPath(e.target.value)} spellCheck={false} />
+      <div>
+        <button className="ghost" onClick={sealOwn}>
+          Seal it in my browser
+        </button>
+      </div>
+      {own && <pre className="wrap">{own}</pre>}
+    </section>
+  );
+}
+
 export function App() {
   const [channels, setChannels] = useState<Channel[]>();
   return (
@@ -434,12 +590,17 @@ export function App() {
           <li>
             The <b>provider</b> claims with the latest voucher, checked by the <code>pqcVerify</code> precompile against the key pinned at open.
           </li>
+          <li>
+            Calls can be <b>sealed</b> with QoreSeal: <b>ML-KEM-1024</b> encryption to keys both sides publish in QoreChain's KEM key registry, so the content
+            of a paid call is post-quantum private too.
+          </li>
         </ol>
       </section>
       <Escrow onChannels={setChannels} />
       <Attacks channels={channels} />
       <Proofs />
       <Verify />
+      <Sealed />
       <footer>
         Read-only: this page holds no keys and sends no transactions. Testnet qorechain-diana. MIT. <a href={REPO}>Source</a>.
       </footer>

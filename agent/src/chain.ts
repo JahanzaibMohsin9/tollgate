@@ -13,6 +13,9 @@ import {
   type UnifiedAccount,
 } from "@qorechain/sdk";
 import { qorechainTestnet } from "@qorechain/evm";
+import { ALGORITHM_ML_KEM_1024, validateMlkemPublicKey } from "@qorechain/qoreseal";
+import { msg as sdkMsg } from "@qorechain/sdk";
+import { registeredKemKey, sameBytes } from "./seal.ts";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createPublicClient, createWalletClient, http, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -103,6 +106,19 @@ export async function ensurePqcKey(acc: UnifiedAccount): Promise<string | undefi
   const proofOfPossession = signProofOfPossession({ chainId: NET.chainId, account: acc.cosmos, keypair: acc.pqc });
   const res = await broadcastNative(acc, "classical", [buildRegisterPqcKeyMsg(acc.cosmos, { pqcKeypair: acc.pqc, proofOfPossession })]);
   return res.transactionHash;
+}
+
+/**
+ * Publish the account's ML-KEM-1024 key in QoreChain's KEM key registry (MsgRegisterKEMKey, hybrid signed).
+ * No-op when that exact key is already registered. Returns the tx hash when it sent one.
+ * The signer encodes messages through the SDK registry, so it gets the SDK's typed message; its bytes are
+ * identical to QoreSeal's buildRegisterKemKeyMessage (checked in the offline tests).
+ */
+export async function ensureKemKey(acc: UnifiedAccount, mlkemPublicKey: Uint8Array): Promise<string | undefined> {
+  if (sameBytes(await registeredKemKey(NET.rest, acc.cosmos), mlkemPublicKey)) return undefined;
+  validateMlkemPublicKey(mlkemPublicKey); // the chain's own FIPS 203 checks, before paying a fee
+  const msg = sdkMsg.pqc.registerKemKey({ sender: acc.cosmos, algorithmId: ALGORITHM_ML_KEM_1024, publicKey: mlkemPublicKey });
+  return (await broadcastNative(acc, "hybrid", [msg], { gas: 500_000 })).transactionHash;
 }
 
 export async function openScopedWindow(acc: UnifiedAccount, p: { blocks: bigint; maxTxs: bigint; maxValueUqor: bigint; allowedTargets: string[] }) {

@@ -13,6 +13,11 @@
  *  - `watchExits()` claims automatically as soon as a payer starts an exit on one of our channels.
  *
  * Demo endpoint: GET /v1/pq-status?address=0x… (a Q-Day readiness oracle backed by the pqcKeyStatus precompile).
+ *
+ * Sealed calls (QoreSeal, ML-KEM-1024): POST /v1/sealed with the same voucher header and, as the body, a QoreSeal
+ * envelope sealed to this provider's key in QoreChain's KEM key registry. The provider opens it (the voucher header
+ * is the envelope's associated data), takes the payment, runs the inner /v1/ path and seals the answer to the
+ * channel's voucher signer's registered key. The receipt signs sha256 of the sealed body as sent. See seal.ts.
  */
 import { mldsa87 } from "@qorechain/pqc";
 import type { UnifiedAccount } from "@qorechain/sdk";
@@ -23,6 +28,8 @@ import { getAddress, hexToBytes, keccak256, toHex, type Address, type Hex } from
 import { evmWindowCost, evmWindowStatus } from "@qorechain/evm";
 import { FEES, NET, openScopedWindow, pqcKeyOf, publicClient, sleep, walletFor } from "./chain.ts";
 import { escrowAbi } from "./escrow.ts";
+import type { SealKeyPair } from "@qorechain/qoreseal";
+import { openRequest, registeredKemKey, sealResponse } from "./seal.ts";
 import { qoreSignBytes, receiptText, voucherText } from "./texts.ts";
 
 interface ChannelInfo {
@@ -45,6 +52,8 @@ export interface ProviderOptions {
   vouchersPath?: string;
   /** Max age of cached channel state (deposit, exit, close). Exits are also caught by watchExits(). Default 2 s. */
   refreshMs?: number;
+  /** QoreSeal keys whose ML-KEM-1024 public key is registered on chain for this provider; enables POST /v1/sealed. */
+  seal?: SealKeyPair;
 }
 
 type Voucher = { cumulative: bigint; sig: Uint8Array };
@@ -58,10 +67,11 @@ export class TollgateProvider {
   private locks = new Map<string, Promise<unknown>>();
   private cache = new Map<string, { at: number; body: unknown }>();
   private unwatch?: () => void;
+  private kemKeys = new Map<string, { at: number; key?: Uint8Array }>(); // voucher signer -> registered ML-KEM key
   private retryAt = new Map<string, number>(); // channel -> earliest next auto-claim attempt (back-off after errors)
   /** Persisted entries that belong to other escrows: kept untouched so a redeploy never loses earned vouchers. */
   private foreign: Record<string, { cumulative: string; sig: string; key?: string }> = {};
-  stats = { paidCalls: 0, rejected: 0, autoClaims: [] as Hex[] };
+  stats = { paidCalls: 0, sealedCalls: 0, rejected: 0, autoClaims: [] as Hex[] };
 
   constructor(private readonly opts: ProviderOptions) {
     this.address = getAddress(opts.account.evm);
@@ -102,8 +112,15 @@ export class TollgateProvider {
 
   async listen(): Promise<number> {
     const port = this.opts.port ?? 8787;
-    this.server = createServer((req, res) => {
-      this.handle(req.url ?? "/", req.headers["x-tollgate-voucher"] as string | undefined)
+    this.server = createServer(async (req, res) => {
+      let body = "";
+      if (req.method === "POST") {
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 64_000) break; // a sealed request is a few KB
+        }
+      }
+      this.handle(req.url ?? "/", req.headers["x-tollgate-voucher"] as string | undefined, req.method === "POST" ? body : undefined)
         .then(({ status, body, headers }) => {
           res.writeHead(status, { "content-type": "application/json", ...headers });
           res.end(body);
@@ -114,7 +131,7 @@ export class TollgateProvider {
         });
     });
     await new Promise<void>((r) => this.server!.listen(port, "127.0.0.1", r));
-    return port;
+    return (this.server.address() as { port: number }).port; // the real port (port 0 picks a free one)
   }
 
   close() {
@@ -215,10 +232,25 @@ export class TollgateProvider {
     return bytes;
   }
 
-  private async handle(url: string, voucher?: string) {
+  /** The voucher signer's ML-KEM-1024 key from QoreChain's KEM key registry (cached 60 s). */
+  private async kemKeyOf(address: Address): Promise<Uint8Array | undefined> {
+    const hit = this.kemKeys.get(address);
+    if (hit && Date.now() - hit.at < 60_000) return hit.key;
+    const key = await registeredKemKey(NET.rest, address);
+    this.kemKeys.set(address, { at: Date.now(), key });
+    return key;
+  }
+
+  private async handle(url: string, voucher?: string, sealedBody?: string) {
     const u = new URL(url, "http://localhost");
-    if (u.pathname === "/health") return { status: 200, headers: {}, body: JSON.stringify({ ok: true, provider: this.address, price_wei: this.opts.priceWei.toString() }) };
-    if (u.pathname !== "/v1/pq-status") return { status: 404, headers: {}, body: JSON.stringify({ error: "not found" }) };
+    if (u.pathname === "/health") {
+      return { status: 200, headers: {}, body: JSON.stringify({ ok: true, provider: this.address, price_wei: this.opts.priceWei.toString(), sealed: !!this.opts.seal }) };
+    }
+    const sealed = u.pathname === "/v1/sealed";
+    if (sealed && (sealedBody === undefined || !this.opts.seal)) {
+      return { status: 404, headers: {}, body: JSON.stringify({ error: "sealed calls are POST /v1/sealed on a provider with a registered KEM key" }) };
+    }
+    if (!sealed && u.pathname !== "/v1/pq-status") return { status: 404, headers: {}, body: JSON.stringify({ error: "not found" }) };
 
     // ---- payment
     if (!voucher) return this.paymentRequired("missing voucher");
@@ -230,7 +262,21 @@ export class TollgateProvider {
     } catch {
       return this.paymentRequired("malformed voucher");
     }
+
+    // A sealed request is opened BEFORE the voucher is taken: one we cannot read costs the payer nothing.
+    // The voucher header is its associated data, so it cannot be replayed with another voucher.
+    let inner = u;
+    if (sealed) {
+      try {
+        inner = new URL(openRequest(this.opts.seal!, sealedBody!, voucher).path, "http://localhost");
+      } catch {
+        return { status: 400, headers: {}, body: JSON.stringify({ error: "sealed request did not open (wrong key, tampered, or sent with another voucher); nothing was charged" }) };
+      }
+      if (inner.pathname !== "/v1/pq-status") return { status: 404, headers: {}, body: JSON.stringify({ error: "sealed path not found; nothing was charged" }) };
+    }
+
     const sig = Uint8Array.from(Buffer.from(sigB64 ?? "", "base64"));
+    let replyKey: Uint8Array | undefined;
     const accepted = await this.withLock(channelId.toString(), async () => {
       let info: ChannelInfo;
       try {
@@ -255,6 +301,12 @@ export class TollgateProvider {
       }
       const msg = qoreSignBytes(voucherText({ chainId: NET.evmChainId, escrow: this.opts.escrow, channelId, provider: this.address, cumulativeWei: cumulative }));
       if (!mldsa87.verify(key, msg, sig)) return "bad voucher signature";
+      if (sealed) {
+        // The answer is sealed to the channel's voucher signer (owner-approved, pinned at open), read from chain.
+        // Refuse BEFORE taking the voucher if it has no registered ML-KEM key.
+        replyKey = await this.kemKeyOf(getAddress(info.voucherSigner));
+        if (!replyKey) return "voucher signer has no ML-KEM-1024 key registered on chain; cannot seal the answer";
+      }
       this.latest.set(channelId.toString(), { cumulative, sig });
       this.persist(); // durable before we answer
       return true;
@@ -263,29 +315,38 @@ export class TollgateProvider {
     this.stats.paidCalls++;
 
     // ---- the paid work: a Q-Day readiness lookup (cached 60 s)
-    const target = u.searchParams.get("address") ?? "";
-    let body: unknown;
-    const hit = this.cache.get(target);
-    if (hit && Date.now() - hit.at < 60_000) body = hit.body;
-    else {
-      try {
-        const st = await pqcKeyOf(getAddress(target));
-        body = {
-          address: getAddress(target),
-          mldsa87_registered: st.registered && st.algorithm === 1,
-          possession_proven: st.possessionProven,
-          q_day_ready: st.registered && st.algorithm === 1 && st.possessionProven,
-          checked_at: new Date().toISOString(),
-        };
-      } catch {
-        body = { error: "invalid address" };
-      }
-      this.cache.set(target, { at: Date.now(), body });
+    let bodyStr = JSON.stringify(await this.work(inner.searchParams.get("address") ?? ""));
+    const headers: Record<string, string> = { "x-tollgate-cumulative": cumulative.toString() };
+    if (sealed) {
+      bodyStr = sealResponse(replyKey!, bodyStr, channelId, cumulative);
+      headers["x-tollgate-sealed"] = "qoreseal ml-kem-1024";
+      headers["content-type"] = "text/plain; charset=utf-8";
+      this.stats.sealedCalls++;
     }
-    const bodyStr = JSON.stringify(body);
     const bodySha256 = createHash("sha256").update(bodyStr).digest("hex");
     const receipt = mldsa87.sign(this.opts.account.pqc.secretKey, qoreSignBytes(receiptText({ provider: this.address, channelId, cumulativeWei: cumulative, bodySha256 })));
-    return { status: 200, headers: { "x-tollgate-receipt": Buffer.from(receipt).toString("base64"), "x-tollgate-cumulative": cumulative.toString() }, body: bodyStr };
+    headers["x-tollgate-receipt"] = Buffer.from(receipt).toString("base64");
+    return { status: 200, headers, body: bodyStr };
+  }
+
+  private async work(target: string): Promise<unknown> {
+    const hit = this.cache.get(target);
+    if (hit && Date.now() - hit.at < 60_000) return hit.body;
+    let body: unknown;
+    try {
+      const st = await pqcKeyOf(getAddress(target));
+      body = {
+        address: getAddress(target),
+        mldsa87_registered: st.registered && st.algorithm === 1,
+        possession_proven: st.possessionProven,
+        q_day_ready: st.registered && st.algorithm === 1 && st.possessionProven,
+        checked_at: new Date().toISOString(),
+      };
+    } catch {
+      body = { error: "invalid address" };
+    }
+    this.cache.set(target, { at: Date.now(), body });
+    return body;
   }
 
   /**

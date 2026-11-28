@@ -6,3 +6,5 @@ provider-vouchers.json
 state.v1.json
 live.out
 live.err
+sealed.out
+mcp-sealed.out

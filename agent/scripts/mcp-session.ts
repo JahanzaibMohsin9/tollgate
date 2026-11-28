@@ -9,6 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { parseEther, type Address } from "viem";
 import { accountFromEnv, loadState } from "../src/chain.ts";
 import { TollgateProvider } from "../src/provider.ts";
+import { sealKeysFromMnemonic } from "../src/seal.ts";
 import { fileURLToPath } from "node:url";
 
 const st = loadState();
@@ -23,6 +24,7 @@ const provider = new TollgateProvider({
   priceWei: PRICE,
   port: 8790,
   vouchersPath: fileURLToPath(new URL("../provider-vouchers.json", import.meta.url)),
+  seal: sealKeysFromMnemonic(process.env.TG_PROVIDER_MNEMONIC!.trim()), // the MCP fetch tool seals its calls
 });
 await provider.listen();
 
